@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+/build/
+
+# The game's files never belong in this repository
+*.4ds
+*.5ds
+*.6ds
+*.dta
+*.bmp
+*.tga
+*.dds
