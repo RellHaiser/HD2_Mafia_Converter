@@ -4,7 +4,7 @@ import os
 import tempfile
 import unittest
 
-from hd2_mafia import bulk, textures
+from hd2_mafia import bulk, collision, textures
 from hd2_mafia.cli import main
 
 from . import hd2_files as hd2
@@ -126,6 +126,59 @@ class Bulk(Folder):
         self.assertEqual(len(self.files("out")), 59)
         with open(self.path("report.txt"), encoding="utf-8") as f:
             self.assertIn("30.4ds: not a .4ds file", f.read())
+
+
+class Missions(Folder):
+    def setUp(self):
+        super().setUp()
+        triangle = hd2.level(3, ((0, 1, 2),))
+        self.put("game/MODELS/Trees/Tree.4ds", hd2.model([], [hd2.frame(1, hd2.mesh(triangle), 0, name=b"top")]))
+        for name in ("A", "B"):
+            self.put("game/Missions/%s/Scene.4ds" % name, MODEL)
+            self.put("game/Missions/%s/scene2.bin" % name, hd2.scene2(hd2.placed(b"t", b"trees\\tree.i3d")))
+            self.put("game/Missions/%s/effects.bin" % name, hd2.chunk(201, hd2.effect(31)))
+            self.put("game/Missions/%s/tree.klz" % name, hd2.collision(
+                [b"t.top"], {(0, 0, 0): (1, [("faces", 0)])}, faces=[hd2.face(52 << 24, 0, (0, 1, 2))]))
+
+    def read(self, *parts):
+        with open(self.path(*parts), "rb") as f:
+            return f.read()
+
+    def test_missions(self):
+        text = self.run_main(self.path("game", "Missions"), "-o", self.path("out"))
+        self.assertEqual(self.files("out"), [m + n for m in ("A/", "B/") for n in ("Scene.4ds", "effects.bin", "tree.klz")])
+        self.assertIn("2 models, 2 collision files, 2 effects files", text)
+        self.assertNotIn(collision.NO_VERTICES, text)           # (found in the game's own folder of models)
+        self.assertEqual(mafia.read_collision(self.read("out", "A", "tree.klz")).shapes[0][0][0], 2 << 24)
+        self.assertEqual(mafia.read_effects(self.read("out", "A", "effects.bin"))[0][0], 31)
+
+    def test_one_file_and_other_models(self):
+        klz = self.path("game", "Missions", "A", "tree.klz")
+        os.makedirs(self.path("empty"))
+        self.assertIn(collision.NO_VERTICES, self.run_main(klz, "--models", self.path("empty"), "-o", self.path("out")))
+        self.assertEqual(self.files("out"), ["tree.klz"])
+        mafia.read_collision(self.read("out", "tree.klz"))
+
+    def test_a_broken_scene_is_reported(self):
+        self.put("game/Missions/A/Scene.4ds", b"broken")
+        text = self.run_main(self.path("game", "Missions", "A", "tree.klz"), "-o", self.path("out"))
+        self.assertIn("the mission's scene cannot be read", text)
+
+    def test_mapping_files(self):
+        materials = self.put("materials.txt", b"\xef\xbb\xbf# mine\n52 = 9  # rock\n\n")
+        effects = self.put("effects.txt", b"31 = -\r\n")
+        self.run_main(self.path("game", "Missions", "A"), "-o", self.path("out"), "--materials", materials, "--effects", effects)
+        self.assertEqual(mafia.read_collision(self.read("out", "tree.klz")).shapes[0][0][0], 9 << 24)
+        self.assertEqual(mafia.read_effects(self.read("out", "effects.bin")), [])
+        for bad in (b"52", b"a = 1", b"1 = 256", b"300 = 1", b"1 = -2"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                main([self.root, "--materials", self.put("bad.txt", bad)])
+
+    def test_several_processes(self):
+        for i in range(4):
+            self.put("game/Missions/%d/tree.klz" % i, self.read("game", "Missions", "A", "tree.klz"))
+        self.run_main(self.path("game", "Missions"), "-o", self.path("out"), "-j", 2)
+        self.assertEqual(len(self.files("out")), 10)
 
 
 class Textures(Folder):

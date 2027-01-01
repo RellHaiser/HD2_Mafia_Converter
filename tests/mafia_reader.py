@@ -245,3 +245,138 @@ def mafia_skinned(level, skin, pose):
             out.append(tuple(x * w + y * (1 - w) for x, y in zip(a, b)))
             i += 1
     return out + [v[:3] for v in level.vertices[i:]]
+
+
+def read_effects(data):
+    """effects.bin: a list of (number, matrix, frame's name or None)."""
+    def chunk(s):
+        start = s.pos
+        kind, size = s.get("HI")
+        assert size >= 6 and start + size <= len(s.data), "a chunk past the end"
+        return kind, start + size
+
+    s, found = Stream(data), []
+    kind, end = chunk(s)
+    assert kind == 100, "different versions"
+    assert end == len(data)
+    while s.pos < end:
+        kind, stop = chunk(s)
+        assert kind == 1000, "error in chunks"
+        matrix, number, name = s.get("16f"), s.get("i"), None
+        if s.pos < stop:
+            _, last = chunk(s)
+            name = s.raw(last - s.pos)
+            assert name.endswith(b"\0") and last == stop
+            name = name[:-1]
+        assert s.pos == stop
+        found.append((number, matrix, name))
+    return found
+
+
+NONFACE, DISABLED, REVERSED = 0x80, 0x20, 0x100
+KNOWN_FLAGS = REVERSED | 0x80000 | 0x100000 | 0x400000 | 0x800000
+
+
+def read_collision(data):
+    """tree.klz as g_collision::LoadCollision (GAME 0x5c2b70) reads it."""
+    s = Stream(data)
+    assert s.raw(4) == b"GifC"
+    _, block, count = s.get("3I")
+    s.raw(8)
+    level = Record(frames=[])
+    for place in [s.get("I") for _ in range(count)]:
+        end = data.index(b"\0", place + 4)
+        assert 24 + 4 * count <= place and end < block
+        level.frames.append((struct.unpack_from("<I", data, place)[0], data[place + 4:end]))
+    s.pos = block
+    level.min_x, level.min_z, level.max_x, level.max_z, level.cell_x, level.cell_z = s.get("6f")
+    level.width, level.height, level.object_cell = s.get("2if")
+    assert level.width > 0 and level.height > 0 and level.cell_x > 0 and level.cell_z > 0 and level.object_cell > 0
+    s.raw(12)
+    counts = {kind: s.get("I4x") for kind in (0, 0x80, 0x81, 0x82, 0x83, 0x84, None)}
+    assert s.pos == block + 0x68
+    level.lines_x = [s.get("f") for _ in range(level.width + 1)]
+    level.lines_z = [s.get("f") for _ in range(level.height + 1)]
+    s.raw(4)
+    level.shapes = {}
+    formats = {0: "I3I4f", 0x81: "2I6f", 0x80: "2I12f32f", 0x84: "2I3f", 0x83: "2I6f32f", 0x82: "2I4f"}
+    for kind, fmt in formats.items():
+        level.shapes[kind] = [s.get(fmt) for _ in range(counts[kind])]
+        for shape in level.shapes[kind]:
+            flags = shape[0]
+            if flags & DISABLED:
+                continue
+            assert not flags & 0xFFFFFF & ~(KNOWN_FLAGS | 0xFF), "flags 0x%x" % flags
+            if kind:
+                assert flags & 0xFF == kind and shape[1] < count
+            else:
+                assert not flags & NONFACE and flags >> 24 not in (24, 41), "a face that Mafia would take for a shape"
+    level.vertices = [s.get("3f") for _ in range(counts[None])]
+    s.raw(4)
+    level.cells = []
+    for _ in range(level.width * level.height):
+        number, _, _, height = s.get("3If")
+        entries = []
+        for _ in range(number):
+            e = s.get("I")
+            kind, offset = e >> 24, e & 0xFFFFFF
+            size = struct.calcsize("<" + formats[kind])
+            assert offset % size == 0 and offset // size < counts[kind]
+            entries.append((kind, offset // size))
+        s.raw(number + -number % 4)
+        assert len(set(entries)) == number, "the same shape twice"
+        level.cells.append((height, entries))
+    assert s.pos == len(data), "%d bytes too many" % (len(data) - s.pos)
+    return level
+
+
+def face_hit(face, corners, start, way, t_max, two_sided=False):
+    """Where a line meets a face, as a share of its way, or None."""
+    n, d = face[4:7], face[7]
+    cosine = n[0] * way[0] + n[1] * way[1] + n[2] * way[2]
+    if (abs(cosine) if two_sided else cosine) < 1e-8:
+        return None
+    t = -(n[0] * start[0] + n[1] * start[1] + n[2] * start[2] + d) / cosine
+    if not 0 <= t < t_max:
+        return None
+    drop = max(range(3), key=lambda i: abs(n[i]))
+    i, j = [a for a in range(3) if a != drop]
+    a, b, c = corners
+    pi, pj = start[i] + way[i] * t - a[i], start[j] + way[j] * t - a[j]
+    e1i, e1j, e2i, e2j = b[i] - a[i], b[j] - a[j], c[i] - a[i], c[j] - a[j]
+    area = e1i * e2j - e1j * e2i
+    if area == 0:
+        return None
+    u, v = (pi * e2j - pj * e2i) / area, (e1i * pj - e1j * pi) / area
+    return t if u >= 0 and v >= 0 and u + v <= 1 else None
+
+
+def cell_range(low, high, origin, size, count):
+    return max(int((low - origin) / size), 0), min(int((high - origin) / size + 1), count)
+
+
+def line_hit(level, corners_of, start, way):
+    """g_collision::_TestLineV (GAME 0x5c6b10) for the faces: (share of the way, the face's number) or None."""
+    end = [a + b for a, b in zip(start, way)]
+    low, high = [min(p) for p in zip(start, end)], [max(p) for p in zip(start, end)]
+    x0, x1 = cell_range(low[0], high[0], level.min_x, level.cell_x, level.width)
+    z0, z1 = cell_range(low[2], high[2], level.min_z, level.cell_z, level.height)
+    best, hit = 1.0, None
+    for z in range(z0, z1):
+        for x in range(x0, x1):
+            height, entries = level.cells[x + z * level.width]
+            if height < low[1]:
+                continue
+            for kind, i in entries:
+                face = level.shapes[kind][i]
+                if kind or face[0] & DISABLED:
+                    continue
+                corners = corners_of(face)
+                if corners[2][0] < low[0]:
+                    continue
+                if corners[0][0] > high[0]:
+                    break                                   # why the order matters
+                t = face_hit(face, corners, start, way, best)
+                if t is not None:
+                    best, hit = t, (t, i)
+    return hit

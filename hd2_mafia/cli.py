@@ -5,7 +5,8 @@ import sys
 import time
 from collections import Counter, OrderedDict
 
-from . import __version__, bulk
+from . import __version__, bulk, mapping
+from .binary import ConversionError
 
 SHOWN = 10                          # of a long list, unless --verbose
 
@@ -13,19 +14,25 @@ EPILOG = """examples:
   python convert.py Models\\bedford.4ds                       one model (and its animation and shadow)
   python convert.py Models -o Mafia\\models                   a whole folder with its subfolders
   python convert.py Models\\w_*.4ds -o out --maps Maps        all weapons, with the textures they use
+  python convert.py Missions -o out\\missions                  all missions' scenes, collisions and effects
 """
 
 
 def parser():
     p = argparse.ArgumentParser(
         prog="convert.py", epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Converts Hidden & Dangerous 2 models (.4ds), animations (.5ds) and shadows (.6ds) for Mafia (2002).")
+        description="Converts Hidden & Dangerous 2 models (.4ds), animations (.5ds), shadows (.6ds), collisions (tree.klz) "
+                    "and mission effects (effects.bin) for Mafia (2002).")
     p.add_argument("inputs", nargs="+", metavar="INPUT", help="files, folders (with all their subfolders) or wildcards")
     p.add_argument("-o", "--output", metavar="FOLDER",
                    help='where the converted files go (default: beside each input, in "<folder>_mafia" or "mafia")')
     p.add_argument("-m", "--maps", metavar="FOLDER", action="append", default=[],
                    help='also copy the textures the models use from this folder to "maps" in the output; can be repeated, '
                         "the first folder that has a texture wins")
+    p.add_argument("--models", metavar="FOLDER", action="append", default=[],
+                   help='the game\'s models, which tree.klz needs (default: the folder "Models" beside "Missions"); can be repeated')
+    p.add_argument("--materials", metavar="FILE", help="a text file that changes tree.klz's surface materials (see the README)")
+    p.add_argument("--effects", metavar="FILE", help="a text file with Mafia's numbers for the effects of effects.bin (see the README)")
     p.add_argument("-f", "--overwrite", action="store_true", help="replace files that are already there")
     p.add_argument("-n", "--check", action="store_true", help="only try the conversion, write nothing")
     p.add_argument("-j", "--jobs", type=int, metavar="N", help="how many processes work at once (default: up to 8)")
@@ -52,8 +59,8 @@ def section(title, lines, limit):
 
 def summary(results, missing, clashes, texture_report, check_only, limit):
     counts = Counter(r.status for r in results)
-    kinds = Counter(os.path.splitext(r.source)[1].lower() for r in results if r.status == "converted")
-    names = {".4ds": "model", ".5ds": "animation", ".6ds": "shadow"}
+    kinds = Counter(bulk.kind_of(r.source) for r in results if r.status == "converted")
+    names = {".4ds": "model", ".5ds": "animation", ".6ds": "shadow", ".klz": "collision file", bulk.EFFECTS: "effects file"}
     done = ", ".join(plural(kinds[k], names[k]) for k in names if kinds[k]) or "nothing"
     text = [("Can be converted: " if check_only else "Converted: ") + done]
     if counts["exists"]:
@@ -93,9 +100,14 @@ def main(argv=None):
             stream.reconfigure(errors="replace")        # (names a console cannot show)
     if args.jobs is not None and args.jobs < 1:
         p.error("--jobs must be at least 1")
-    for folder in args.maps:
+    for folder in args.maps + args.models:
         if not os.path.isdir(folder):
-            p.error("no such maps folder: " + folder)
+            p.error("no such folder: " + folder)
+    try:
+        settings = bulk.Settings(tuple(args.models), args.materials and mapping.read_mapping(args.materials, mapping.MAX_MATERIAL),
+                                 args.effects and mapping.read_mapping(args.effects, mapping.MAX_EFFECT))
+    except (ConversionError, OSError) as e:
+        p.error(str(e))
     if args.output and os.path.exists(args.output) and not os.path.isdir(args.output):
         p.error("the output is not a folder: " + args.output)
 
@@ -110,7 +122,7 @@ def main(argv=None):
         if interactive:
             print("\r%d / %d files" % (done, total), end="", file=sys.stderr, flush=True)
 
-    results = bulk.convert_all(jobs, args.jobs, args.overwrite, args.check, progress)
+    results = bulk.convert_all(jobs, args.jobs, args.overwrite, args.check, progress, settings)
     if interactive and jobs:
         print(file=sys.stderr)
     texture_report = None
@@ -120,7 +132,7 @@ def main(argv=None):
     text, failed = summary(results, missing, clashes, texture_report, args.check, None if args.verbose else SHOWN)
     print("\n".join(text))
     if not jobs and not failed:
-        print("No .4ds, .5ds or .6ds files found.")
+        print("No .4ds, .5ds, .6ds, .klz or effects.bin files found.")
         failed = True
     elif not args.check and outputs:
         print("\nOutput: %s (%.1f s)" % (", ".join(outputs), time.time() - start))

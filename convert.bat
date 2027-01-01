@@ -8,7 +8,7 @@ if not errorlevel 1 set PYTHON=py -3
 %PYTHON% "%~dp0convert.py" %*
 goto end
 :help
-echo Drop .4ds, .5ds or .6ds files, or whole folders, on this file.
+echo Drop .4ds, .5ds, .6ds, tree.klz or effects.bin files, or whole folders, on this file.
 echo For more choices run: python convert.py --help
 :end
 pause

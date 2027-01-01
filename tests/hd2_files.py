@@ -111,3 +111,89 @@ def bmp(bits=8, compression=0):
     row = bytes((4 * bits // 8 + 3) // 4 * 4)
     return (b"BM" + struct.pack("<IHHI", offset + 4 * len(row), 0, 0, offset)
             + struct.pack("<IiiHHIIiiII", 40, 4, 4, 1, bits, compression, 0, 0, 0, colors, 0) + bytes(4 * colors) + row * 4)
+
+
+def chunk(kind, *parts):
+    content = b"".join(parts)
+    return struct.pack("<HI", kind, 6 + len(content)) + content
+
+
+def effect(number, name=None, position=(1, 2, 3)):
+    return chunk(1000, struct.pack("<16fI", *IDENTITY[:12], *position, 1, number), chunk(1001, name + b"\0") if name else b"")
+
+
+def placed(name, model=None, kind=9, position=None, rotation=None, scale=None, parent=None):
+    """An object of a scene2.bin; the rotation is w, x, y, z."""
+    parts = [chunk(0x4011, struct.pack("<I", kind)), chunk(0x10, name + b"\0")]
+    for part, values in ((0x20, position), (0x22, rotation), (0x2D, scale)):
+        if values:
+            parts.append(chunk(part, struct.pack("<%df" % len(values), *values)))
+    if model:
+        parts.append(chunk(0x2012, model + b"\0"))
+    if parent:
+        parts.append(chunk(0x4020, chunk(0x10, parent + b"\0")))
+    return chunk(0x4010, *parts)
+
+
+def scene2(*objects):
+    return chunk(0x4C53, chunk(0x0001, bytes(8)), chunk(0x4000, *objects))
+
+
+def face(flags, frame, corners, normal=(0, -1, 0), d=0):
+    return struct.pack("<4I4f", flags | 5, *(frame << 16 | c for c in corners), *normal, d)
+
+
+# The simple shapes, each with the type in its flags; the numbers are all different to see where they go
+def aabb(flags=0, frame=0):
+    return struct.pack("<2I6f", flags | 0x81, frame, 1, 2, 3, 4, 5, 6)
+
+
+def solid_box(flags=0, frame=0):
+    return struct.pack("<2I14f32f", flags | 0x80, frame, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, 10, 11, 12, -1, *range(100, 132))
+
+
+def pole(flags=0, frame=0):
+    return struct.pack("<2I3f12x", flags | 0x84, frame, 1, 2, 3)
+
+
+def rectangle(flags=0, frame=0):
+    return struct.pack("<2I6f32f", flags | 0x83, frame, 1, 2, 3, 4, 5, 6, *range(100, 132))
+
+
+def sphere(flags=0, frame=0):
+    return struct.pack("<2I6f", flags | 0x82, frame, 9, -1, 1, 2, 3, -1)
+
+
+CONVEX, CAPSULE = struct.pack("<I", 0x85) + bytes(0x21C), struct.pack("<I", 0x87) + bytes(0x8C)
+TABLE_ORDER = ("faces", "aabbs", "boxes", "poles", "rectangles", "spheres", "convexes", "unused", "capsules")
+KINDS = {"faces": 0, "boxes": 0x80, "aabbs": 0x81, "spheres": 0x82, "rectangles": 0x83, "poles": 0x84, "convexes": 0x85,
+         "capsules": 0x87}
+
+
+def collision(names=(), cells=None, size=(1, 1, 1), own=(), version=0x10005, **tables):
+    """size: the columns, layers and rows, each 10 wide; cells: {(column, layer, row): (height, [(table, number)])}"""
+    columns, layers, rows = size
+    table = {k: tables.get(k, ()) for k in TABLE_ORDER}
+    records = [struct.pack("<I", 1) + n + b"\0" for n in names]
+    places, place = [], 24 + 4 * len(names)
+    for record in records:
+        places.append(place)
+        place += len(record)
+    out = b"GifC" + struct.pack("<5I", version, place, len(names), 0x21F, 0) + struct.pack("<%dI" % len(places), *places) + b"".join(records)
+    out += struct.pack("<6f2i", 0, 0, 10 * columns, 10 * rows, 10, 10, columns, rows)
+    out += struct.pack("<4fi5I", 20, 0, 10 * layers, 10, layers, *[7] * 5)
+    for k in ("faces", "boxes", "aabbs", "spheres", "rectangles", "poles", None, "convexes", "unused", "capsules"):
+        out += struct.pack("<iI", len(table[k]) if k else len(own), 7)
+    out += bytes(12)
+    for count, more in ((columns, 0), (layers, 0), (rows, 4)):
+        out += struct.pack("<%df" % (count + 1 + more), *(10 * i for i in range(count + 1 + more)))
+    out += b"".join(b"".join(table[k]) for k in TABLE_ORDER)
+    out += b"".join(struct.pack("<4f", *v, 1) for v in own) + bytes(16)
+    for row in range(rows):
+        for layer in range(layers):
+            for column in range(columns):
+                height, entries = (cells or {}).get((column, layer, row), (-10000, []))
+                out += struct.pack("<2I2f", len(entries), 7, height, -10000)
+                for kind, i in entries:
+                    out += struct.pack("<I", KINDS[kind] << 24 | len(table[kind][0]) * i)
+    return out

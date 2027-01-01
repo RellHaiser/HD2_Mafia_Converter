@@ -6,6 +6,8 @@ __pycache__/
 *.4ds
 *.5ds
 *.6ds
+*.klz
+*.bin
 *.dta
 *.bmp
 *.tga

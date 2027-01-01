@@ -1,25 +1,38 @@
 """Converts many files at once: collects them from files, folders and wildcards, and spreads the work over the processors."""
+import functools
 import glob
 import os
 import shutil
 from collections import namedtuple
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
-from . import textures
+from . import scene, textures
 from .animation import convert_animation
 from .binary import AlreadyMafia, ConversionError
+from .collision import convert_collision
+from .effects import convert_effects
 from .mafia_model import convert_model, textures_of
 from .shadow import convert_shadow
 
-EXTENSIONS = (".4ds", ".5ds", ".6ds")
+EXTENSIONS = (".4ds", ".5ds", ".6ds", ".klz")
+EFFECTS = "effects.bin"            # (the other .bin files have other formats)
 MAPS_FOLDER = "maps"
 FEW_FILES = 32                      # not worth starting other processes for
 
 Job = namedtuple("Job", "source target")
+# models: the folders with the models that missions place; materials, effects: changes to the numbers (see mapping.py)
+Settings = namedtuple("Settings", "models materials effects", defaults=((), None, None))
 # status: "converted", "exists", "mafia" (already in Mafia's format) or "failed"
 Result = namedtuple("Result", "source target status message warnings textures alphas")
 
 MISSING_ANIMATION = "the model names an animation (.5ds) that is not beside it"
+
+
+def kind_of(path):
+    """What a file is: its extension, EFFECTS, or None for a file that cannot be converted."""
+    name = os.path.basename(path).lower()
+    extension = os.path.splitext(name)[1]
+    return EFFECTS if name == EFFECTS else extension if extension in EXTENSIONS else None
 
 
 def same_path(path):
@@ -48,7 +61,7 @@ def expand(inputs):
             continue
         found = sorted(glob.glob(item, recursive=True))
         if any(c in item for c in "*?["):
-            found = [p for p in found if os.path.isdir(p) or p.lower().endswith(EXTENSIONS)]
+            found = [p for p in found if os.path.isdir(p) or kind_of(p)]
         if found:
             paths += found
         else:
@@ -101,7 +114,7 @@ def collect(paths, output=None):
             # (An output folder inside the input is not input)
             dirs[:] = sorted(d for d in dirs if not any(same_path(os.path.join(root, d)) == same_path(o) for o in outputs))
             for name in sorted(files):
-                if name.lower().endswith(EXTENSIONS):
+                if kind_of(name):
                     add(os.path.join(root, name), os.path.join(target, os.path.relpath(root, path), name))
     return [Job(s, os.path.normpath(t)) for s, t in jobs], sorted({os.path.abspath(o) for o in outputs}), clashes
 
@@ -120,7 +133,31 @@ def write_file(path, data):
         raise
 
 
-def convert_file(job, overwrite=False, check_only=False):
+@functools.lru_cache(maxsize=4)
+def models_in(folders):
+    return scene.Models(folders)
+
+
+def game_models(mission):
+    """The game's folder "Models" for a mission's folder (Missions\\<name>), as a tuple."""
+    game = os.path.dirname(os.path.dirname(os.path.abspath(mission)))
+    found = scene.entries(game).get("models")
+    return (found,) if found else ()
+
+
+def convert_mission_collision(path, data, settings):
+    mission = os.path.dirname(path) or "."
+    folders = tuple(settings.models) or game_models(mission)
+    place, warnings = None, []
+    try:
+        place = scene.mission_scene(mission, models_in(folders))
+    except (ConversionError, OSError) as e:
+        warnings.append(("the mission's scene cannot be read", str(e)))
+    data, more = convert_collision(data, place, settings.materials)
+    return data, warnings + more
+
+
+def convert_file(job, overwrite=False, check_only=False, settings=Settings()):
     def result(status, message="", warnings=(), names=(), alphas=()):
         return Result(job.source, job.target, status, message, list(warnings), set(names), set(alphas))
 
@@ -128,23 +165,27 @@ def convert_file(job, overwrite=False, check_only=False):
         if same_path(job.source) == same_path(job.target):
             return result("failed", "the output would replace the original")
         exists = os.path.exists(job.target) and not overwrite and not check_only
-        extension = os.path.splitext(job.source)[1].lower()
-        if exists and extension != ".4ds":
+        kind = kind_of(job.source)
+        if exists and kind != ".4ds":
             return result("exists")
         with open(job.source, "rb") as f:
             data = f.read()
         warnings, names, alphas = [], (), ()
-        if extension == ".4ds":
+        if kind == ".4ds":
             data, warnings, model = convert_model(data)
             names, alphas = textures_of(model)
             if model.has_animation and not any(p.lower().endswith(".5ds") for p in companions(job.source)):
                 warnings.append((MISSING_ANIMATION, ""))
-        elif extension == ".5ds":
+        elif kind == ".5ds":
             data = convert_animation(data)
-        elif extension == ".6ds":
+        elif kind == ".6ds":
             data = convert_shadow(data)
+        elif kind == ".klz":
+            data, warnings = convert_mission_collision(job.source, data, settings)
+        elif kind == EFFECTS:
+            data, warnings = convert_effects(data, settings.effects)
         else:
-            return result("failed", "not a .4ds, .5ds or .6ds file")
+            return result("failed", "not a .4ds, .5ds, .6ds, .klz or effects.bin file")
         if exists:                  # (read all the same, for its textures)
             return result("exists", names=names, alphas=alphas)
         if not check_only:
@@ -158,24 +199,36 @@ def convert_file(job, overwrite=False, check_only=False):
         return result("failed", "%s: %s" % (type(e).__name__, e))
 
 
-def convert_chunk(jobs, overwrite, check_only):
-    return [convert_file(job, overwrite, check_only) for job in jobs]
+def convert_chunk(jobs, overwrite, check_only, settings):
+    return [convert_file(job, overwrite, check_only, settings) for job in jobs]
 
 
-def convert_all(jobs, workers=None, overwrite=False, check_only=False, progress=None):
+def split(jobs, size):
+    """The jobs in chunks of at most `size`; collisions take long, so each is a chunk of its own."""
+    chunks, room = [], False
+    for job in jobs:
+        alone = kind_of(job.source) == ".klz"
+        if alone or not room or len(chunks[-1]) == size:
+            chunks.append([])
+        chunks[-1].append(job)
+        room = not alone
+    return chunks
+
+
+def convert_all(jobs, workers=None, overwrite=False, check_only=False, progress=None, settings=Settings()):
     """Converts all jobs; the results are in the jobs' order. progress(done, total) is called now and then."""
     workers = workers or min(os.cpu_count() or 1, 8)
     results = []
-    if workers == 1 or len(jobs) <= FEW_FILES:
+    if workers == 1 or len(jobs) <= FEW_FILES and sum(kind_of(j.source) == ".klz" for j in jobs) < 4:
         for job in jobs:
-            results.append(convert_file(job, overwrite, check_only))
+            results.append(convert_file(job, overwrite, check_only, settings))
             if progress:
                 progress(len(results), len(jobs))
         return results
-    size = max(1, min(50, len(jobs) // (workers * 4)))
-    chunks = [jobs[i:i + size] for i in range(0, len(jobs), size)]
+    chunks = split(jobs, max(1, min(50, len(jobs) // (workers * 4))))
     with ProcessPoolExecutor(min(workers, len(chunks))) as pool:
-        for done in pool.map(convert_chunk, chunks, [overwrite] * len(chunks), [check_only] * len(chunks)):
+        work = functools.partial(convert_chunk, overwrite=overwrite, check_only=check_only, settings=settings)
+        for done in pool.map(work, chunks):
             results += done
             if progress:
                 progress(len(results), len(jobs))
